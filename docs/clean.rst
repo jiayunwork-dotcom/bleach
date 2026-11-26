@@ -342,8 +342,229 @@ Defaults are stored in ``bleach.css_sanitizer.ALLOWED_CSS_PROPERTIES`` and
 .. autodata:: bleach.css_sanitizer.ALLOWED_SVG_PROPERTIES
 
 .. autoclass:: bleach.css_sanitizer.CSSSanitizer
+   :members:
 
 .. versionadded:: 5.0
+
+
+.. _clean-chapter-url-policy:
+
+URL policies (``url_policy``)
+=============================
+
+Bleach can leave URLs in three different places in the output:
+
+1. URI-valued HTML attributes such as ``href`` and ``src``,
+2. ``url()`` references inside sanitized CSS, and
+3. links produced or adjusted by :mod:`bleach.linkifier`.
+
+A *url policy* is a single callable with the signature
+``url_policy(url, kind)`` that lets you govern all of them with one rule. It
+always receives the **decoded** URL--HTML character references and CSS
+backslash escapes are resolved before the call--plus a ``kind`` saying where
+the URL came from:
+
+* :data:`bleach.url_policy.HTML_ATTRIBUTE` -- a URI-valued HTML attribute,
+* :data:`bleach.url_policy.CSS_URL` -- a ``url()`` in a CSS declaration,
+* :data:`bleach.url_policy.LINK` -- the final ``href`` of an existing or
+  generated link.
+
+The policy returns either a replacement URL string or ``None``.  ``None``
+means *reject*: the offending HTML attribute or CSS declaration is removed
+(when a CSS declaration contains several ``url()`` calls, rejecting any one
+of them removes the whole declaration while the other declarations stay),
+and a rejected link is unwrapped so its text and child content remain.
+
+For example:
+
+.. doctest::
+
+   >>> from bleach.sanitizer import Cleaner
+
+   >>> def url_policy(url, kind):
+   ...     if 'evil' in url:
+   ...         return None
+   ...     if 'staging' in url:
+   ...         return url.replace('staging', 'www')
+   ...     return url
+
+   >>> cleaner = Cleaner(
+   ...     tags={'a', 'img'},
+   ...     attributes={'a': ['href'], 'img': ['src']},
+   ...     url_policy=url_policy,
+   ... )
+   >>> cleaner.clean('<a href="http://evil.example/x">x</a>')
+   '<a>x</a>'
+   >>> cleaner.clean('<a href="http://staging.example/x">x</a>')
+   '<a href="http://www.example/x">x</a>'
+
+The policy sees the actual address even when the source hides it behind an
+HTML character reference:
+
+.. doctest::
+
+   >>> from bleach.sanitizer import Cleaner
+
+   >>> def url_policy(url, kind):
+   ...     return None if 'evil' in url else url
+
+   >>> cleaner = Cleaner(
+   ...     tags={'a'},
+   ...     attributes={'a': ['href']},
+   ...     url_policy=url_policy,
+   ... )
+   >>> cleaner.clean('<a href="http://&#x65;vil.example/x">x</a>')
+   '<a>x</a>'
+
+A rewritten HTML attribute URL is checked against the cleaner's allowed
+``protocols`` itself--the original value's allow decision is never reused to
+admit a dangerous replacement:
+
+.. doctest::
+
+   >>> from bleach.sanitizer import Cleaner
+
+   >>> def to_javascript(url, kind):
+   ...     return 'javascript:alert(1)'
+
+   >>> Cleaner(
+   ...     tags={'a'},
+   ...     attributes={'a': ['href']},
+   ...     url_policy=to_javascript,
+   ... ).clean('<a href="http://ok.example/x">x</a>')
+   '<a>x</a>'
+
+In CSS, every ``url()`` of an otherwise allowed declaration is checked,
+including quoted strings, CSS escapes and nested functions:
+
+.. doctest::
+
+   >>> from bleach.sanitizer import Cleaner
+   >>> from bleach.css_sanitizer import CSSSanitizer
+
+   >>> def url_policy(url, kind):
+   ...     return None if 'evil' in url else url
+
+   >>> css_cleaner = Cleaner(
+   ...     tags={'p'},
+   ...     attributes={'p': ['style']},
+   ...     css_sanitizer=CSSSanitizer(
+   ...         allowed_css_properties=['color', 'background']
+   ...     ),
+   ...     url_policy=url_policy,
+   ... )
+   >>> css_cleaner.clean(
+   ...     '<p style="color: red; '
+   ...     'background: url(http://evil.example/x.png)">t</p>'
+   ... )
+   '<p style="color: red;">t</p>'
+
+One policy on the Cleaner also flows through a
+:class:`~bleach.linkifier.LinkifyFilter`, so URLs generated from plain text
+after the sanitizer has run cannot bypass it.  The link decision is made
+**after** all linkify callbacks, on their final result:
+
+.. doctest::
+
+   >>> from bleach.sanitizer import Cleaner
+   >>> from bleach.css_sanitizer import CSSSanitizer
+   >>> from bleach.linkifier import LinkifyFilter
+
+   >>> def url_policy(url, kind):
+   ...     if 'evil' in url:
+   ...         return None
+   ...     if 'staging' in url:
+   ...         return url.replace('staging', 'www')
+   ...     return url
+
+   >>> combined = Cleaner(
+   ...     tags={'a', 'p'},
+   ...     attributes={'a': ['href'], 'p': ['style']},
+   ...     css_sanitizer=CSSSanitizer(
+   ...         allowed_css_properties=['background']
+   ...     ),
+   ...     filters=[LinkifyFilter],
+   ...     url_policy=url_policy,
+   ... )
+   >>> combined.clean(
+   ...     'see http://staging.com/path and http://evil.org/ here'
+   ... )
+   'see <a href="http://www.com/path" rel="nofollow">http://staging.com/path</a> and http://evil.org/ here'
+
+Injection safety of return values
+---------------------------------
+
+The value a policy returns is treated as untrusted data.  It is always
+emitted through a quoted, escaped grammar and, whenever it contains
+suspicious characters, the serialized construct is parsed again and the
+decoded URL compared to the returned string.  Quotes, angle brackets,
+parentheses or entity-looking text therefore cannot turn into extra
+attributes, tags or declarations--they stay inert content of the one URL,
+or the value is rejected.  A value that re-parses to anything other than
+the same single URL is dropped.
+
+Sharing a CSSSanitizer
+----------------------
+
+The policy is handed to a shared ``CSSSanitizer`` per cleaning call rather
+than stored on it, so one :class:`~bleach.css_sanitizer.CSSSanitizer`
+instance can be reused by several cleaners without their policies ever
+bleeding into each other.  A CSSSanitizer may still be given its own
+``url_policy`` for standalone use; a per-call policy then takes
+precedence.
+
+Without a ``url_policy`` argument everything behaves exactly as before.
+
+.. autodata:: bleach.url_policy.HTML_ATTRIBUTE
+
+.. autodata:: bleach.url_policy.CSS_URL
+
+.. autodata:: bleach.url_policy.LINK
+
+
+How URLs and decisions move through the pipeline
+-------------------------------------------------
+
+The policy always operates on a *decoded* URL, never on source spelling,
+and the decoding is done by the parser that already owns that grammar:
+
+* For an HTML attribute the html5lib token stream value is run through the
+  existing entity conversion before the policy is called, so
+  ``java&#x73;cript:`` is presented as ``javascript:``.
+* For CSS, tinycss2 already strips string quotes and resolves backslash
+  escapes (``\\61`` -> ``a``) while tokenizing; the policy receives the
+  token's decoded ``value``.
+* For links the policy runs after every linkify callback and sees the
+  final ``href`` the callbacks settled on.
+
+Decisions are kept local to the stage that made them rather than threaded
+through the whole token stream: the
+:class:`~bleach.sanitizer.BleachSanitizerFilter` handles attribute URLs,
+the :class:`~bleach.css_sanitizer.CSSSanitizer` handles CSS ``url()``
+tokens, and the :class:`~bleach.linkifier.LinkifyFilter` handles link
+hrefs.  A :class:`~bleach.sanitizer.Cleaner` simply injects the same
+callable into each stage when it builds its filter chain, and passes it to
+the CSS sanitizer *per cleaning call* so a shared CSSSanitizer never
+retains one cleaner's policy.  This keeps the html5lib token format
+unchanged and means stages remain independently usable.
+
+**Syntax boundaries.** A replacement is never concatenated into markup or
+CSS text by hand.  HTML attribute values go through the quoted,
+entity-aware serializer; CSS replacements are produced by asking tinycss2
+to parse a single self-contained ``url("...")`` component value, which by
+construction cannot contain a second declaration or escape the function.
+Each side then re-parses its own serialized construct to confirm the
+decoded result equals the returned URL.
+
+**Re-parse cost.** The defensive re-parse is deliberately conditional.  A
+value made only of characters inert in the target grammar (the common case
+of ordinary ``http(s)`` URLs) skips verification entirely--there is no
+second HTML parse or tinycss2 parse.  Only values containing characters
+that could possibly alter the grammar (``& < > " '`` for HTML; quotes,
+backslashes, parentheses, semicolons, ``&`` for CSS) pay for one extra
+parse of a tiny single-attribute fragment or single declaration.  CSS
+still parses each style attribute once as before; the policy adds no
+full-document re-parsing.
 
 
 Using ``bleach.sanitizer.Cleaner``

@@ -6,6 +6,7 @@ from xml.sax.saxutils import unescape
 
 from bleach import html5lib_shim
 from bleach import parse_shim
+from bleach import url_policy as url_policy_module
 
 
 #: Set of allowed tags
@@ -92,6 +93,7 @@ class Cleaner:
         strip_comments=True,
         filters=None,
         css_sanitizer=None,
+        url_policy=None,
     ):
         """Initializes a Cleaner
 
@@ -120,6 +122,19 @@ class Cleaner:
         :arg CSSSanitizer css_sanitizer: instance with a "sanitize_css" method for
             sanitizing style attribute values and style text; defaults to None
 
+        :arg url_policy: optional callable with the ``(url, kind)``
+            signature.  It is called with the *decoded* URL and one of the
+            kinds in :mod:`bleach.url_policy` and must return either a
+            replacement URL string or ``None`` to reject the URL (dropping
+            the offending attribute, CSS declaration or link).  A single
+            policy given here is threaded through attribute cleaning, CSS
+            cleaning (including the shared ``css_sanitizer``, without
+            mutating it) and any :class:`~bleach.linkifier.LinkifyFilter`
+            in ``filters``.  Rewritten HTML attribute URLs are still
+            subject to ``protocols``--a rewrite cannot inherit the
+            original value's allow decision.  Defaults to ``None`` which
+            preserves the historical behavior exactly.
+
         """
         self.tags = tags
         self.attributes = attributes
@@ -128,6 +143,7 @@ class Cleaner:
         self.strip_comments = strip_comments
         self.filters = filters or []
         self.css_sanitizer = css_sanitizer
+        self.url_policy = url_policy
 
         self.parser = html5lib_shim.BleachHTMLParser(
             tags=self.tags,
@@ -197,13 +213,43 @@ class Cleaner:
             strip_html_comments=self.strip_comments,
             css_sanitizer=self.css_sanitizer,
             allowed_protocols=self.protocols,
+            url_policy=self.url_policy,
         )
 
-        # Apply any filters after the BleachSanitizerFilter
+        # Apply any filters after the BleachSanitizerFilter.  A url_policy
+        # set on the Cleaner is handed to filters that understand it
+        # (notably LinkifyFilter) so one policy covers every URL that can
+        # end up in the output--including URLs generated or rewritten
+        # downstream.
         for filter_class in self.filters:
-            filtered = filter_class(source=filtered)
+            if self.url_policy is not None and _filter_accepts_url_policy(filter_class):
+                filtered = filter_class(source=filtered, url_policy=self.url_policy)
+            else:
+                filtered = filter_class(source=filtered)
 
         return self.serializer.render(filtered)
+
+
+def _filter_accepts_url_policy(filter_class):
+    """Whether a filter can be constructed with a ``url_policy`` keyword.
+
+    Custom third-party filters keep working unchanged: the extra argument
+    is only passed when the filter's constructor declares support.  The
+    callable itself is inspected (rather than its ``__init__``) so factory
+    wrappers such as :func:`functools.partial` are recognized too.  A
+    wrapper that has *already* bound a ``url_policy`` reports False so it
+    is not passed the keyword a second time.
+    """
+    bound_keywords = getattr(filter_class, "keywords", None)
+    if bound_keywords and "url_policy" in bound_keywords:
+        return False
+    try:
+        import inspect
+
+        return "url_policy" in inspect.signature(filter_class).parameters
+    except (TypeError, ValueError):
+        # Built-in/C-extension callables without inspectable signatures
+        return False
 
 
 def attribute_filter_factory(attributes):
@@ -268,6 +314,7 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
         strip_disallowed_tags=False,
         strip_html_comments=True,
         css_sanitizer=None,
+        url_policy=None,
     ):
         """Creates a BleachSanitizerFilter instance
 
@@ -298,6 +345,10 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
         :arg CSSSanitizer css_sanitizer: instance with a "sanitize_css" method for
             sanitizing style attribute values and style text; defaults to None
 
+        :arg url_policy: optional ``(url, kind)`` callable applied to every
+            URI-valued attribute and, via the css sanitizer, every CSS
+            ``url()``; defaults to None
+
         """
         # NOTE(willkg): This is the superclass of
         # html5lib.filters.sanitizer.Filter. We call this directly skipping the
@@ -317,6 +368,7 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
         self.svg_attr_val_allows_ref = svg_attr_val_allows_ref
         self.css_sanitizer = css_sanitizer
         self.svg_allow_local_href = svg_allow_local_href
+        self.url_policy = url_policy
 
     def sanitize_stream(self, token_iterator):
         for token in token_iterator:
@@ -530,6 +582,55 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
 
         return None
 
+    def apply_attribute_url_policy(self, value):
+        """Applies the url_policy to one URI-valued HTML attribute.
+
+        The policy receives the *decoded* address: HTML character entities
+        in the attribute value are resolved first so the policy never has
+        to reason about source spellings such as ``java&#x73;cript:``.
+
+        A ``None`` decision (or a rewrite that fails either the protocol
+        check or the HTML round-trip check) drops the whole attribute.  A
+        rewritten value is checked against the allowed protocols itself;
+        the original value's allow decision is never reused for the new
+        value.
+
+        :arg str value: the raw (entity-bearing) attribute value
+
+        :returns: the attribute value to serialize, or ``None`` to drop
+            the attribute
+        """
+        decoded = html5lib_shim.convert_entities(value)
+
+        decision = url_policy_module.apply_url_policy(
+            self.url_policy, decoded, url_policy_module.HTML_ATTRIBUTE
+        )
+        if decision is None:
+            return None
+
+        # Every surviving value--whether kept or rewritten--must pass the
+        # protocol check itself.  The check normalizes entities/whitespace
+        # internally, so it is run against the actual URL string.
+        if self.sanitize_uri_value(decision, self.allowed_protocols) is None:
+            return None
+
+        if decision == value == decoded:
+            # The policy kept the value and the raw spelling had no
+            # entities, so it is already the exact URL string. Preserve
+            # the historical output byte-for-byte and skip the re-parse.
+            return value
+
+        # Anything else--a rewrite, or source text that carried HTML
+        # entities (even when the policy effectively kept the decoded
+        # URL)--goes through neutralization plus a round-trip check, so
+        # entity-style text in the return value can never silently
+        # re-parse as a different URL.
+        neutralized = url_policy_module.neutralize_html_url(decision)
+        if not url_policy_module.verify_html_url_roundtrip(decision, neutralized):
+            return None
+
+        return neutralized
+
     def allow_token(self, token):
         """Handles the case where we're allowing the tag"""
         if "data" in token:
@@ -553,10 +654,16 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                 # Drop attributes with uri values that use a disallowed protocol
                 # Sanitize attributes with uri values
                 if namespaced_name in self.attr_val_is_uri:
-                    new_value = self.sanitize_uri_value(val, self.allowed_protocols)
-                    if new_value is None:
-                        continue
-                    val = new_value
+                    if self.url_policy is not None:
+                        new_value = self.apply_attribute_url_policy(val)
+                        if new_value is None:
+                            continue
+                        val = new_value
+                    else:
+                        new_value = self.sanitize_uri_value(val, self.allowed_protocols)
+                        if new_value is None:
+                            continue
+                        val = new_value
 
                 # Drop values in svg attrs with non-local IRIs
                 if namespaced_name in self.svg_attr_val_allows_ref:
@@ -582,7 +689,12 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                 # If it's a style attribute, sanitize it
                 if namespaced_name == (None, "style"):
                     if self.css_sanitizer:
-                        val = self.css_sanitizer.sanitize_css(val)
+                        # Pass the Cleaner's policy per call so a shared
+                        # CSSSanitizer never leaks one Cleaner's policy
+                        # into another.
+                        val = self.css_sanitizer.sanitize_css(
+                            val, url_policy=self.url_policy
+                        )
                     else:
                         # FIXME(willkg): if style is allowed, but no
                         # css_sanitizer was set up, then this is probably a

@@ -4,6 +4,7 @@ from urllib.parse import quote
 
 from bleach import callbacks as linkify_callbacks
 from bleach import html5lib_shim
+from bleach import url_policy as url_policy_module
 
 
 #: List of default callbacks
@@ -114,6 +115,7 @@ class Linker:
         url_re=URL_RE,
         email_re=EMAIL_RE,
         recognized_tags=html5lib_shim.HTML_TAGS,
+        url_policy=None,
     ):
         """Creates a Linker instance
 
@@ -134,6 +136,15 @@ class Linker:
         :arg set recognized_tags: the set of tags that linkify knows about;
             everything else gets escaped
 
+        :arg url_policy: optional callable with the ``(url, kind)``
+            signature (``kind`` is :data:`bleach.url_policy.LINK` here).
+            It is invoked with the final ``href`` *after* all callbacks
+            have run, for existing links, auto-detected URLs and generated
+            ``mailto:`` links alike.  Returning a string rewrites the
+            href; returning ``None`` unwraps the link while keeping its
+            final text and child content.  Defaults to ``None`` which
+            preserves the historical behavior.
+
         :returns: linkified text as unicode
 
         """
@@ -142,6 +153,7 @@ class Linker:
         self.parse_email = parse_email
         self.url_re = url_re
         self.email_re = email_re
+        self.url_policy = url_policy
 
         # Create a parser/tokenizer that allows all HTML tags and escapes
         # anything not in that list.
@@ -188,6 +200,7 @@ class Linker:
             parse_email=self.parse_email,
             url_re=self.url_re,
             email_re=self.email_re,
+            url_policy=self.url_policy,
         )
         return self.serializer.render(filtered)
 
@@ -214,6 +227,7 @@ class LinkifyFilter(html5lib_shim.Filter):
         parse_email=False,
         url_re=URL_RE,
         email_re=EMAIL_RE,
+        url_policy=None,
     ):
         """Creates a LinkifyFilter instance
 
@@ -232,6 +246,12 @@ class LinkifyFilter(html5lib_shim.Filter):
 
         :arg email_re: email matching regex
 
+        :arg url_policy: optional ``(url, kind)`` callable applied to the
+            final link ``href`` after every callback has run, with
+            :data:`bleach.url_policy.LINK` as the kind.  ``None`` rejects
+            the link (its text/children are emitted without an anchor);
+            a string rewrites the href.  Defaults to ``None``.
+
         """
         super().__init__(source)
 
@@ -241,6 +261,44 @@ class LinkifyFilter(html5lib_shim.Filter):
 
         self.url_re = url_re
         self.email_re = email_re
+        self.url_policy = url_policy
+
+    def apply_url_policy(self, attrs):
+        """Runs the url_policy over the final href of a link.
+
+        This is always called *after* :meth:`apply_callbacks`, so the
+        policy decides on the fully rewritten target and cannot be
+        bypassed by a callback that changed the href.
+
+        :arg dict attrs: callback-adjusted attribute dict containing an
+            ``(None, "href")`` entry
+
+        :returns: ``(attrs, allowed)`` where ``allowed`` is False when the
+            policy rejected the link (callers must then emit the text or
+            child content without an anchor)
+        """
+        if self.url_policy is None:
+            return attrs, True
+
+        href_key = (None, "href")
+        if href_key not in attrs:
+            return attrs, True
+
+        decision = url_policy_module.apply_url_policy(
+            self.url_policy, attrs[href_key], url_policy_module.LINK
+        )
+        if decision is None:
+            return attrs, False
+
+        if decision != attrs[href_key]:
+            neutralized = url_policy_module.neutralize_html_url(decision)
+            if not url_policy_module.verify_html_url_roundtrip(decision, neutralized):
+                # A rewrite that would not survive an HTML re-parse as the
+                # same single URL is treated as a rejection.
+                return attrs, False
+            attrs[href_key] = neutralized
+
+        return attrs, True
 
     def apply_callbacks(self, attrs, is_new):
         """Given an attrs dict and an is_new bool, runs through callbacks
@@ -324,15 +382,30 @@ class LinkifyFilter(html5lib_shim.Filter):
                         )
 
                     else:
-                        # Add an "a" tag for the new link
-                        _text = attrs.pop("_text", "")
-                        new_tokens.extend(
-                            [
-                                {"type": "StartTag", "name": "a", "data": attrs},
-                                {"type": "Characters", "data": str(_text)},
-                                {"type": "EndTag", "name": "a"},
-                            ]
-                        )
+                        # The policy runs last, on the final callback
+                        # result, so mailto: rewrites can't bypass it.
+                        attrs, allowed = self.apply_url_policy(attrs)
+                        if not allowed:
+                            new_tokens.append(
+                                {
+                                    "type": "Characters",
+                                    "data": attrs.get("_text", match.group(0)),
+                                }
+                            )
+                        else:
+                            # Add an "a" tag for the new link
+                            _text = attrs.pop("_text", "")
+                            new_tokens.extend(
+                                [
+                                    {
+                                        "type": "StartTag",
+                                        "name": "a",
+                                        "data": attrs,
+                                    },
+                                    {"type": "Characters", "data": str(_text)},
+                                    {"type": "EndTag", "name": "a"},
+                                ]
+                            )
                     end = match.end()
 
                 if new_tokens:
@@ -442,21 +515,41 @@ class LinkifyFilter(html5lib_shim.Filter):
                         )
 
                     else:
-                        # Add the "a" tag!
-                        if prefix:
-                            new_tokens.append({"type": "Characters", "data": prefix})
+                        # The policy runs last, on the final callback
+                        # result, so generated/rewritten URLs can't
+                        # bypass it.
+                        attrs, allowed = self.apply_url_policy(attrs)
+                        if not allowed:
+                            new_tokens.append(
+                                {
+                                    "type": "Characters",
+                                    "data": prefix + attrs.get("_text", url) + suffix,
+                                }
+                            )
+                        else:
+                            # Add the "a" tag!
+                            if prefix:
+                                new_tokens.append(
+                                    {"type": "Characters", "data": prefix}
+                                )
 
-                        _text = attrs.pop("_text", "")
-                        new_tokens.extend(
-                            [
-                                {"type": "StartTag", "name": "a", "data": attrs},
-                                {"type": "Characters", "data": str(_text)},
-                                {"type": "EndTag", "name": "a"},
-                            ]
-                        )
+                            _text = attrs.pop("_text", "")
+                            new_tokens.extend(
+                                [
+                                    {
+                                        "type": "StartTag",
+                                        "name": "a",
+                                        "data": attrs,
+                                    },
+                                    {"type": "Characters", "data": str(_text)},
+                                    {"type": "EndTag", "name": "a"},
+                                ]
+                            )
 
-                        if suffix:
-                            new_tokens.append({"type": "Characters", "data": suffix})
+                            if suffix:
+                                new_tokens.append(
+                                    {"type": "Characters", "data": suffix}
+                                )
 
                     end = match.end()
 
@@ -497,6 +590,22 @@ class LinkifyFilter(html5lib_shim.Filter):
             yield {"type": "Characters", "data": text}
 
         else:
+            # The policy runs last of all, on the href the callbacks
+            # settled on.
+            attrs, allowed = self.apply_url_policy(attrs)
+
+            if not allowed:
+                # Unwrap the anchor while keeping the final text and any
+                # child content between the original start and end tags.
+                inner_tokens = token_buffer[1:-1]
+                new_text = attrs.get("_text", text)
+                if new_text != text:
+                    # A callback replaced the whole content with new text.
+                    yield {"type": "Characters", "data": str(new_text)}
+                else:
+                    yield from inner_tokens
+                return
+
             new_text = attrs.pop("_text", "")
             a_token["data"] = attrs
 

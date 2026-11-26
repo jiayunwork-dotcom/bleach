@@ -383,6 +383,50 @@ customize recognized email TLDs:
 
 :ref:`LinkifyFilter <linkify-LinkifyFilter>` also accepts these options.
 
+
+.. _linkify-url-policy:
+
+Allowing, rewriting or rejecting links (``url_policy``)
+=======================================================
+
+A :class:`~bleach.linkifier.Linker` (or ``LinkifyFilter``) accepts an
+optional ``url_policy`` callable of the form ``url_policy(url, kind)``.
+It is invoked with :data:`bleach.url_policy.LINK` as the kind for every
+link--existing anchors, auto-detected URLs and generated ``mailto:``
+links--and runs **after** all callbacks, so it always decides on the
+final, fully rewritten ``href`` and a callback cannot bypass it.
+
+Returning ``None`` rejects the link: the anchor is removed while its final
+text and child content are kept. Returning a string rewrites the href.
+
+.. doctest::
+
+   >>> from bleach.linkifier import Linker
+
+   >>> def url_policy(url, kind):
+   ...     if 'evil' in url:
+   ...         return None
+   ...     return url.replace('staging.', 'www.')
+
+   >>> Linker(url_policy=url_policy).linkify(
+   ...     'go http://staging.example.com now'
+   ... )
+   'go <a href="http://www.example.com" rel="nofollow">http://staging.example.com</a> now'
+
+   >>> Linker(url_policy=url_policy).linkify(
+   ...     '<a href="http://evil.example.com/x"><b>read</b> this</a>'
+   ... )
+   '<b>read</b> this'
+
+   >>> Linker(parse_email=True, url_policy=url_policy).linkify(
+   ...     'mail jim@evil.example.org now'
+   ... )
+   'mail jim@evil.example.org now'
+
+The same keyword is available on :func:`bleach.linkify`, and on the
+:class:`~bleach.sanitizer.Cleaner` it is threaded through an attached
+``LinkifyFilter`` automatically--see :ref:`clean-chapter-url-policy`.
+
 .. autoclass:: bleach.linkifier.Linker
    :members:
 

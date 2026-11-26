@@ -1,6 +1,24 @@
 Bleach changes
 ==============
 
+Unreleased
+----------
+
+**New features**
+
+* Add an optional ``url_policy`` callable to ``Cleaner``,
+  ``CSSSanitizer``, ``Linker`` and ``LinkifyFilter``. The policy
+  receives the decoded URL together with a source kind
+  (``HTML_ATTRIBUTE``, ``CSS_URL`` or ``LINK``) and returns a
+  replacement URL string or ``None`` to reject it. A single policy on a
+  ``Cleaner`` spans URI-valued attributes, every CSS ``url()`` (including
+  quoted, escaped and nested forms) and the linkify callback chain;
+  rewritten HTML attribute URLs are re-checked against the allowed
+  protocols, and policy return values are neutralized and round-trip
+  verified so they cannot inject attributes, tags or declarations.
+  Without a ``url_policy`` all behavior is unchanged.
+
+
 Version 6.2.0 (October 29th, 2024)
 ----------------------------------
 **Backwards incompatible changes**

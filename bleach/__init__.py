@@ -8,6 +8,11 @@ from bleach.sanitizer import (
     ALLOWED_TAGS,
     Cleaner,
 )
+from bleach.url_policy import (
+    CSS_URL,
+    HTML_ATTRIBUTE,
+    LINK,
+)
 
 
 # yyyymmdd
@@ -16,7 +21,14 @@ __releasedate__ = "20241029"
 __version__ = "6.2.0"
 
 
-__all__ = ["clean", "linkify"]
+__all__ = [
+    "clean",
+    "linkify",
+    # url_policy source categories
+    "HTML_ATTRIBUTE",
+    "CSS_URL",
+    "LINK",
+]
 
 
 def clean(
@@ -27,6 +39,7 @@ def clean(
     strip=False,
     strip_comments=True,
     css_sanitizer=None,
+    url_policy=None,
 ):
     """Clean an HTML fragment of malicious content and return it
 
@@ -68,6 +81,12 @@ def clean(
     :arg CSSSanitizer css_sanitizer: instance with a "sanitize_css" method for
         sanitizing style attribute values and style text; defaults to None
 
+    :arg url_policy: optional ``(url, kind)`` callable applied to every
+        URL that survives cleaning--URI-valued attributes, CSS ``url()``
+        declarations and, when used with a linkify filter, link hrefs.
+        Return a replacement URL string or ``None`` to reject the URL.
+        Defaults to None, which preserves the historical behavior.
+
     :returns: cleaned text as unicode
 
     """
@@ -78,11 +97,18 @@ def clean(
         strip=strip,
         strip_comments=strip_comments,
         css_sanitizer=css_sanitizer,
+        url_policy=url_policy,
     )
     return cleaner.clean(text)
 
 
-def linkify(text, callbacks=DEFAULT_CALLBACKS, skip_tags=None, parse_email=False):
+def linkify(
+    text,
+    callbacks=DEFAULT_CALLBACKS,
+    skip_tags=None,
+    parse_email=False,
+    url_policy=None,
+):
     """Convert URL-like strings in an HTML fragment to links
 
     This function converts strings that look like URLs, domain names and email
@@ -118,8 +144,19 @@ def linkify(text, callbacks=DEFAULT_CALLBACKS, skip_tags=None, parse_email=False
 
     :arg bool parse_email: whether or not to linkify email addresses
 
+    :arg url_policy: optional ``(url, kind)`` callable (with
+        :data:`bleach.url_policy.LINK` as the kind) run on each link's
+        final href after the callbacks.  Returning ``None`` unwraps the
+        link while keeping its text; returning a string rewrites the
+        href.  Defaults to None.
+
     :returns: linkified text as unicode
 
     """
-    linker = Linker(callbacks=callbacks, skip_tags=skip_tags, parse_email=parse_email)
+    linker = Linker(
+        callbacks=callbacks,
+        skip_tags=skip_tags,
+        parse_email=parse_email,
+        url_policy=url_policy,
+    )
     return linker.linkify(text)
