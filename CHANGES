@@ -18,6 +18,20 @@ Unreleased
   verified so they cannot inject attributes, tags or declarations.
   Without a ``url_policy`` all behavior is unchanged.
 
+* Add an optional ``fidelity`` mode to ``Cleaner`` and ``bleach.clean``.
+  When enabled, tags whose structure needed no repair, whose attributes do
+  not collide and that the security rules leave completely untouched keep
+  their exact source spelling--tag and attribute casing, attribute order,
+  whitespace, quoting and the spelling of entities in safe text. Removing a
+  forbidden attribute splices only that attribute and the whitespace that
+  separated it out of the source tag; surrounding safe tags and text are not
+  reserialized. Misnesting, duplicate attributes, unclosed quotes, entity
+  ambiguity, ``url_policy`` rewrites and CSS sanitization fall back to the
+  regular serializer, so the reparsed element tree, text and attributes are
+  identical to an ordinary clean. The security rules, allowed/forbidden
+  decisions and default output are unchanged; with ``fidelity=False`` (the
+  default) output stays byte-for-byte identical.
+
 
 Version 6.2.0 (October 29th, 2024)
 ----------------------------------

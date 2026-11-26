@@ -1,0 +1,5 @@
+<a onclick="evil" href="test">test</a>
+--
+<a href="test">test</a>
+--
+<a href="test">test</a>

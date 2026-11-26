@@ -59,6 +59,11 @@ from bleach._vendor.html5lib._tokenizer import (
 from bleach._vendor.html5lib._trie import (
     Trie,
 )  # noqa: E402 module level import not at top of file
+from bleach._vendor.html5lib.treebuilders import (
+    getTreeBuilder,
+)  # noqa: E402 module level import not at top of file
+
+from bleach.fidelity import SourceMap  # noqa: E402 module level import not at top of file
 
 
 #: Map of entity name to expanded entity
@@ -305,7 +310,14 @@ class InputStreamWithMemory:
 
 
 class BleachHTMLTokenizer(HTMLTokenizer):
-    """Tokenizer that doesn't consume character entities"""
+    """Tokenizer that doesn't consume character entities
+
+    When the owning parser runs in fidelity mode it additionally records the
+    exact source spelling of every tag token in the parser's
+    :class:`~bleach.fidelity.SourceMap`.  The record is per tag: parse errors
+    raised while tokenizing one tag only damage that tag's record, never the
+    provenance of the tags before or after it.
+    """
 
     def __init__(self, consume_entities=False, **kwargs):
         super().__init__(**kwargs)
@@ -317,6 +329,11 @@ class BleachHTMLTokenizer(HTMLTokenizer):
 
         # Remember the last token emitted; needed for block element spacing
         self.emitted_last_token = None
+
+        # Fidelity provenance state. The parser attribute is set by the
+        # html5lib tokenizer __init__; source_map is only present when the
+        # parser is a FidelityParser.
+        self._source_map = getattr(self.parser, "source_map", None)
 
     def __iter__(self):
         last_error_token = None
@@ -344,7 +361,7 @@ class BleachHTMLTokenizer(HTMLTokenizer):
                         )
                     )
                     last_error_token = None
-                    yield token
+                    yield self._after_tag_token(token)
 
                 elif (
                     last_error_token["data"] == "expected-closing-tag-but-got-char"
@@ -376,7 +393,7 @@ class BleachHTMLTokenizer(HTMLTokenizer):
 
                 else:
                     yield last_error_token
-                    yield token
+                    yield self._after_tag_token(token)
                     last_error_token = None
 
                 continue
@@ -387,7 +404,10 @@ class BleachHTMLTokenizer(HTMLTokenizer):
                 last_error_token = token
                 continue
 
-            yield token
+            if token["type"] in TAG_TOKEN_TYPES:
+                yield self._after_tag_token(token)
+            else:
+                yield token
 
         if last_error_token:
             if last_error_token["data"] == "eof-in-tag-name":
@@ -418,6 +438,35 @@ class BleachHTMLTokenizer(HTMLTokenizer):
             else:
                 yield last_error_token
 
+    def _after_tag_token(self, token):
+        """Attaches fidelity provenance to a fully emitted tag token."""
+        if self._source_map is None:
+            return token
+        # The html5lib tokenizer collapses duplicate attributes (first
+        # wins). A collapse means the source spelling and the tree token no
+        # match one to one, so mark the record damaged directly instead of
+        # relying on a ParseError reaching the parser.
+        current = getattr(self, "currentToken", None)
+        raw_pairs = current.get("data") if isinstance(current, dict) else None
+        if isinstance(raw_pairs, list) and isinstance(token.get("data"), dict):
+            seen = set()
+            for attr_name, _val in raw_pairs:
+                key = attr_name.lower()
+                if key in seen:
+                    self._source_map.note_tokenizer_error()
+                    break
+                seen.add(key)
+        index = self._source_map.close_tag(
+            self.stream.get_tag(), bool(token.get("selfClosing"))
+        )
+        if index is not None:
+            token["__bleach_source_index__"] = index
+            if token["type"] == TAG_TOKEN_TYPE_END:
+                self._source_map.register_end_tag(
+                    index, token.get("name", "").lower()
+                )
+        return token
+
     def consumeEntity(self, allowedChar=None, fromAttribute=False):
         # If this tokenizer is set to consume entities, then we can let the
         # superclass do its thing.
@@ -442,7 +491,21 @@ class BleachHTMLTokenizer(HTMLTokenizer):
         # we've collected so far and we do that by calling start_tag() on
         # the input stream wrapper.
         self.stream.start_tag()
-        return super().tagOpenState()
+        if self._source_map is not None:
+            # Open a new provenance record. Its source text is filled in when
+            # (and only when) a real tag token is emitted.
+            self._source_map.open_tag()
+        result = super().tagOpenState()
+        # If super() decided this '<' was not actually a tag (e.g. '<>' or
+        # '<?'), no tag token will follow; invalidate the dangling record
+        # instead of removing it so later indices remain stable.
+        if (
+            self._source_map is not None
+            and self._source_map.open_tag_index is not None
+            and self.state == self.dataState
+        ):
+            self._source_map.abandon_tag()
+        return result
 
     def emitCurrentToken(self):
         token = self.currentToken
@@ -483,16 +546,148 @@ class BleachHTMLTokenizer(HTMLTokenizer):
             self.currentToken = self.emitted_last_token = new_token
             self.tokenQueue.append(new_token)
             self.state = self.dataState
+            # This tag-like text never becomes an element, so mark its
+            # record unusable (but keep the list indices stable).
+            if self._source_map is not None:
+                self._source_map.abandon_tag()
             return
 
         self.emitted_last_token = self.currentToken
         super().emitCurrentToken()
 
 
-class BleachHTMLParser(HTMLParser):
-    """Parser that uses BleachHTMLTokenizer"""
+class FidelityTreeBuilder:
+    """Treebuilder factory that binds elements to their source records.
 
-    def __init__(self, tags, strip, consume_entities, **kwargs):
+    This wraps the stock etree treebuilder class: the only change is that
+    element creation looks up the token's ``__bleach_source_index__`` marker
+    and registers the resulting xml.etree Element with the parser's
+    :class:`~bleach.fidelity.SourceMap`.  Tree construction itself is
+    untouched, so the parsed tree is exactly the stock one.
+    """
+
+    def __init__(self, source_map):
+        self.source_map = source_map
+
+    def __call__(self, namespaceHTMLElements):
+        base_builder = getTreeBuilder("etree")(namespaceHTMLElements)
+        source_map = self.source_map
+
+        class _BoundTreeBuilder(type(base_builder)):
+            def insertElementNormal(self, token):
+                element = super().insertElementNormal(token)
+                source_map.bind_element(
+                    element._element, token.get("__bleach_source_index__")
+                )
+                return element
+
+            def insertElementTable(self, token):
+                # Foster-parented elements are structurally displaced by a
+                # parse repair; the source map marks that epoch separately,
+                # but binding still happens so that an element later moved
+                # back into place keeps its identity.
+                element = super().insertElementTable(token)
+                source_map.bind_element(
+                    element._element, token.get("__bleach_source_index__")
+                )
+                return element
+
+            def createElement(self, token):
+                element = super().createElement(token)
+                source_map.bind_element(
+                    element._element, token.get("__bleach_source_index__")
+                )
+                return element
+
+            def reset(self):
+                super().reset()
+                source_map.begin_parse()
+
+        return _BoundTreeBuilder(
+            namespaceHTMLElements,
+        )
+
+
+class FidelityParser(HTMLParser):
+    """HTMLParser that owns a :class:`~bleach.fidelity.SourceMap`.
+
+    The map is created once per parser instance but reset on every parse and
+    on every internal html5lib reparse, so alternating ``clean()`` calls on
+    the same Cleaner can never share provenance.  Every tree-level parse
+    error advances the repair epoch, invalidating reuse for elements born
+    before the repair.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.source_map = SourceMap()
+        tree = kwargs.pop("tree", None)
+        if tree is None:
+            tree = getTreeBuilder("etree")
+        elif isinstance(tree, FidelityTreeBuilder):
+            # Bind the factory to this parser's provenance map, even if the
+            # same factory instance was handed in by the Cleaner.
+            tree = FidelityTreeBuilder(self.source_map)
+        super().__init__(tree=tree, *args, **kwargs)
+
+    def _parse(
+        self, stream, innerHTML=False, container="div", scripting=True, **kwargs
+    ):
+        # Mirror html5lib.HTMLParser._parse exactly, additionally resetting
+        # the source map (also covering the ReparseException path) and using
+        # Bleach's entity-preserving tokenizer.
+        self.source_map.begin_parse()
+        self.innerHTMLMode = innerHTML
+        self.container = container
+        self.scripting = scripting
+        self.tokenizer = BleachHTMLTokenizer(
+            stream=stream,
+            consume_entities=self.consume_entities,
+            parser=self,
+            **kwargs,
+        )
+        self.reset()
+
+        try:
+            self.mainLoop()
+        except ReparseException:
+            self.reset()
+            self.mainLoop()
+
+    def reset(self):
+        # html5lib's reparse path calls reset() without going through
+        # _parse, so drop all provenance collected up to the exception.
+        self.source_map.begin_parse()
+        super().reset()
+
+    def parseError(self, errorcode="XXX-undefined-error", datavars=None):
+        # Tokenizer-level ParseError tokens reach here while the tokenizer is
+        # still reading a tag (the tokenizer's currentToken is that tag);
+        # attribute that damage to the open record. Everything else
+        # (misnesting, implied end tags, foster parenting, ...) is a
+        # tree-level repair and invalidates provenance from that point on.
+        tokenizer = getattr(self, "tokenizer", None)
+        current_token = getattr(tokenizer, "currentToken", None)
+        if (
+            self.source_map.open_tag_index is not None
+            and current_token is not None
+            and current_token.get("type") in TAG_TOKEN_TYPES
+        ):
+            self.source_map.note_tokenizer_error()
+        else:
+            self.source_map.mark_repair()
+        super().parseError(errorcode, datavars)
+
+
+class BleachHTMLParser(FidelityParser):
+    """Parser that uses BleachHTMLTokenizer
+
+    Inherits the :class:`FidelityParser` provenance machinery.  The
+    provenance stays dormant unless a :class:`FidelityTreeBuilder` is passed
+    as ``tree``; the tokenizer only records when it finds a ``source_map``
+    on the parser, which always exists but stays unused in that case.
+    """
+
+    def __init__(self, tags, strip, consume_entities, tree=None, **kwargs):
         """
         :arg tags: set of allowed tags--everything else is either stripped or
             escaped; if None, then this doesn't look at tags at all
@@ -500,6 +695,11 @@ class BleachHTMLParser(HTMLParser):
             if tags=None, then this doesn't have any effect
         :arg consume_entities: whether to consume entities (default behavior) or
             leave them as is when tokenizing (BleachHTMLTokenizer-added behavior)
+        :arg tree: optional html5lib treebuilder *class/factory* (called with
+            ``namespaceHTMLElements``).  Fidelity cleaning passes a
+            :class:`FidelityTreeBuilder` so elements get bound to their
+            source records; ``None`` selects the stock etree builder and the
+            provenance map stays dormant.
 
         """
         self.tags = (
@@ -507,7 +707,7 @@ class BleachHTMLParser(HTMLParser):
         )
         self.strip = strip
         self.consume_entities = consume_entities
-        super().__init__(**kwargs)
+        super().__init__(tree=tree, **kwargs)
 
     def _parse(
         self, stream, innerHTML=False, container="div", scripting=True, **kwargs
@@ -518,19 +718,16 @@ class BleachHTMLParser(HTMLParser):
         # https://html.spec.whatwg.org/multipage/scripting.html#the-noscript-element
         #
         # Override HTMLParser so we can swap out the tokenizer for our own.
-        self.innerHTMLMode = innerHTML
-        self.container = container
-        self.scripting = scripting
-        self.tokenizer = BleachHTMLTokenizer(
-            stream=stream, consume_entities=self.consume_entities, parser=self, **kwargs
+        # FidelityParser._parse performs the same html5lib steps while also
+        # resetting the source map and building a BleachHTMLTokenizer.
+        FidelityParser._parse(
+            self,
+            stream,
+            innerHTML=innerHTML,
+            container=container,
+            scripting=scripting,
+            **kwargs,
         )
-        self.reset()
-
-        try:
-            self.mainLoop()
-        except ReparseException:
-            self.reset()
-            self.mainLoop()
 
 
 def convert_entity(value):

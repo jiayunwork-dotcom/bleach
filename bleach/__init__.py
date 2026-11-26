@@ -40,6 +40,7 @@ def clean(
     strip_comments=True,
     css_sanitizer=None,
     url_policy=None,
+    fidelity=False,
 ):
     """Clean an HTML fragment of malicious content and return it
 
@@ -87,6 +88,13 @@ def clean(
         Return a replacement URL string or ``None`` to reject the URL.
         Defaults to None, which preserves the historical behavior.
 
+    :arg bool fidelity: when True, tags the security rules leave untouched
+        keep their exact source spelling (casing, attribute order,
+        whitespace, quoting and entity spellings in safe text); malformed or
+        modified regions fall back to the regular serializer.  See
+        :class:`bleach.sanitizer.Cleaner` for the full semantics.  Defaults
+        to False, which preserves the historical output byte for byte.
+
     :returns: cleaned text as unicode
 
     """
@@ -98,6 +106,7 @@ def clean(
         strip_comments=strip_comments,
         css_sanitizer=css_sanitizer,
         url_policy=url_policy,
+        fidelity=fidelity,
     )
     return cleaner.clean(text)
 

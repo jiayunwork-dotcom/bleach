@@ -626,6 +626,46 @@ Trivial Filter example:
 .. versionadded:: 2.0
 
 
+Preserving source spelling (``fidelity``)
+=========================================
+
+By default ``clean`` normalizes the spelling of every tag it keeps: tag and
+attribute names are lowercased, attribute values are double-quoted and
+whitespace between attributes is collapsed. That makes review diffs noisy
+even when nothing security-relevant changed.
+
+Pass ``fidelity=True`` (or construct a ``Cleaner(fidelity=True)``) to keep
+the exact source spelling of every tag the security rules leave untouched:
+
+.. code-block:: pycon
+
+   >>> import bleach
+   >>> bleach.clean('<A HREF="http://example.com" TITLE="t">Hi</A>')
+   '<a href="http://example.com" title="t">Hi</a>'
+   >>> bleach.clean('<A HREF="http://example.com" TITLE="t">Hi</A>', fidelity=True)
+   '<A HREF="http://example.com" TITLE="t">Hi</A>'
+
+In fidelity mode:
+
+* tags that need no structural repair, have no duplicate attributes and
+  whose attributes are all allowed keep their original casing, attribute
+  order, whitespace, quoting and the entity spelling used in safe text;
+* deleting a forbidden attribute removes only that attribute and the
+  whitespace that separated it--the other attributes and the safe sibling
+  tags before and after it are not rewritten;
+* misnested tags, duplicate attributes, unclosed quotes and ambiguous
+  entities are reserialized with the regular serializer for just the
+  affected region;
+* a value changed by a ``url_policy`` or by the ``CSSSanitizer`` is always
+  emitted with the processed value--fidelity never reuses a stale source
+  slice to bypass an actual modification.
+
+Whether or not a source slice is reused, the fragment re-parses to exactly
+the same element tree, text and attributes as an ordinary clean. The
+security rules themselves never change, and the default (``fidelity=False``)
+output is byte-for-byte identical to previous Bleach releases.
+
+
 Using ``bleach.sanitizer.BleachSanitizerFilter``
 ================================================
 

@@ -1,0 +1,5 @@
+<A HREF="http://example.com" TITLE="t">Hi</A>
+--
+<a href="http://example.com" title="t">Hi</a>
+--
+<A HREF="http://example.com" TITLE="t">Hi</A>

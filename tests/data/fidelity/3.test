@@ -1,0 +1,5 @@
+<em>left</em><script>alert(1)</script><em>right</em>
+--
+<em>left</em>&lt;script&gt;alert(1)&lt;/script&gt;<em>right</em>
+--
+<em>left</em>&lt;script&gt;alert(1)&lt;/script&gt;<em>right</em>

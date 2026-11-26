@@ -7,6 +7,33 @@ from xml.sax.saxutils import unescape
 from bleach import html5lib_shim
 from bleach import parse_shim
 from bleach import url_policy as url_policy_module
+from bleach.fidelity import (
+    ATTR_DECISIONS_KEY,
+    rebuild_tag_with_attrs,
+    tag_reparses_equivalently,
+)
+from bleach._vendor.html5lib.constants import voidElements
+from bleach._vendor.html5lib.constants import rcdataElements
+from bleach._vendor.html5lib.constants import cdataElements
+
+
+#: Elements whose content uses an alternative text tokenization (raw text or
+#: CDATA). Their start/end tags must stay inside one serializer run so the
+# serializer's in_cdata tracking remains consistent.
+_RAWTEXT_ELEMENT_NAMES = frozenset(rcdataElements) | frozenset(cdataElements)
+
+
+#: Attribute decision recorded for fidelity rendering.
+#:
+#: ``"kept"``   -- the attribute survived with its exact source value, so
+#:                 its source span can be reused verbatim.
+#: ``"changed"``-- the attribute survived but its value was rewritten
+#:                 (url_policy replacement, CSS sanitization, SVG IRI fixup),
+#:                 so its source span must not be reused.
+#: ``"dropped"``-- the attribute was rejected; the span splice removes it.
+ATTR_KEPT = "kept"
+ATTR_CHANGED = "changed"
+ATTR_DROPPED = "dropped"
 
 
 #: Set of allowed tags
@@ -94,6 +121,7 @@ class Cleaner:
         filters=None,
         css_sanitizer=None,
         url_policy=None,
+        fidelity=False,
     ):
         """Initializes a Cleaner
 
@@ -135,6 +163,19 @@ class Cleaner:
             original value's allow decision.  Defaults to ``None`` which
             preserves the historical behavior exactly.
 
+        :arg bool fidelity: when True, tags whose structure needed no repair,
+            whose attributes do not collide and that the security rules leave
+            completely untouched keep their exact source spelling--tag and
+            attribute casing, order, whitespace, quoting and the spelling of
+            entities in safe text.  Removing a forbidden attribute only
+            splices that attribute out; surrounding safe tags and text are
+            not reserialized.  Malformed regions (misnesting, duplicate
+            attributes, unclosed quotes, entity ambiguity) and values changed
+            by a url policy or CSS sanitizer fall back to the regular
+            serializer, so the reparsed result is identical to an ordinary
+            clean.  Defaults to ``False``, which preserves the historical
+            output byte for byte.
+
         """
         self.tags = tags
         self.attributes = attributes
@@ -144,13 +185,24 @@ class Cleaner:
         self.filters = filters or []
         self.css_sanitizer = css_sanitizer
         self.url_policy = url_policy
+        self.fidelity = bool(fidelity)
 
-        self.parser = html5lib_shim.BleachHTMLParser(
-            tags=self.tags,
-            strip=self.strip,
-            consume_entities=False,
-            namespaceHTMLElements=False,
-        )
+        # With custom filters the token stream can be rewritten after the
+        # security decision, so source provenance cannot be trusted to still
+        # describe the output. Fidelity still runs, but every tag falls back
+        # to the serializer unless the filter leaves it untouched; this
+        # keeps the feature safe without special-casing third-party filters.
+        self._fidelity_active = self.fidelity
+
+        parser_kwargs = {
+            "tags": self.tags,
+            "strip": self.strip,
+            "consume_entities": False,
+            "namespaceHTMLElements": False,
+        }
+        if self.fidelity:
+            parser_kwargs["tree"] = html5lib_shim.FidelityTreeBuilder(None)
+        self.parser = html5lib_shim.BleachHTMLParser(**parser_kwargs)
         self.walker = html5lib_shim.getTreeWalker("etree")
         self.serializer = html5lib_shim.BleachHTMLSerializer(
             quote_attr_values="always",
@@ -205,8 +257,16 @@ class Cleaner:
             return ""
 
         dom = self.parser.parseFragment(text)
+        walker_stream = self.walker(dom)
+
+        if self.fidelity:
+            # Stamp walker tag tokens with their etree element so the
+            # renderer can look up source provenance. The annotation happens
+            # before the security filter and never alters its decisions.
+            walker_stream = _ElementAnnotatingFilter(walker_stream, dom)
+
         filtered = BleachSanitizerFilter(
-            source=self.walker(dom),
+            source=walker_stream,
             allowed_tags=self.tags,
             attributes=self.attributes,
             strip_disallowed_tags=self.strip,
@@ -221,11 +281,22 @@ class Cleaner:
         # (notably LinkifyFilter) so one policy covers every URL that can
         # end up in the output--including URLs generated or rewritten
         # downstream.
+        if self.filters and self.fidelity:
+            # Snapshot the security filter's tag tokens before downstream
+            # filters can touch them.  A filter that changes, adds or
+            # removes an attribute invalidates source reuse for that tag,
+            # because the source slice no longer describes the final token.
+            filtered = _TagSnapshotFilter(filtered)
         for filter_class in self.filters:
             if self.url_policy is not None and _filter_accepts_url_policy(filter_class):
                 filtered = filter_class(source=filtered, url_policy=self.url_policy)
             else:
                 filtered = filter_class(source=filtered)
+
+        if self.fidelity:
+            return FidelityRenderer(
+                self.serializer, self.parser.source_map
+            ).render(filtered)
 
         return self.serializer.render(filtered)
 
@@ -641,6 +712,10 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
             # At the end of this loop, we have the final set of attributes
             # we're keeping.
             attrs = {}
+            # Per-attribute decisions keyed by the original (namespace, name)
+            # tuple; consumed by the fidelity renderer to decide between
+            # verbatim span reuse, span splicing and full reserialization.
+            decisions = {}
             for namespaced_name, val in token["data"].items():
                 namespace, name = namespaced_name
 
@@ -649,7 +724,11 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                 # NOTE(willkg): We pass in the attribute name--not a namespaced
                 # name.
                 if not self.attr_filter(token["name"], name, val):
+                    decisions[namespaced_name] = ATTR_DROPPED
                     continue
+
+                original_val = val
+                changed = False
 
                 # Drop attributes with uri values that use a disallowed protocol
                 # Sanitize attributes with uri values
@@ -657,11 +736,13 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                     if self.url_policy is not None:
                         new_value = self.apply_attribute_url_policy(val)
                         if new_value is None:
+                            decisions[namespaced_name] = ATTR_DROPPED
                             continue
                         val = new_value
                     else:
                         new_value = self.sanitize_uri_value(val, self.allowed_protocols)
                         if new_value is None:
+                            decisions[namespaced_name] = ATTR_DROPPED
                             continue
                         val = new_value
 
@@ -670,6 +751,7 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                     new_val = re.sub(r"url\s*\(\s*[^#\s][^)]+?\)", " ", unescape(val))
                     new_val = new_val.strip()
                     if not new_val:
+                        decisions[namespaced_name] = ATTR_DROPPED
                         continue
 
                     else:
@@ -684,6 +766,7 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                         (html5lib_shim.namespaces["xlink"], "href"),
                     ]:
                         if re.search(r"^\s*[^#\s]", val):
+                            decisions[namespaced_name] = ATTR_DROPPED
                             continue
 
                 # If it's a style attribute, sanitize it
@@ -704,10 +787,17 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
                         # there was no sanitizer set
                         val = ""
 
+                if val != original_val:
+                    changed = True
+
                 # At this point, we want to keep the attribute, so add it in
                 attrs[namespaced_name] = val
+                decisions[namespaced_name] = (
+                    ATTR_CHANGED if changed else ATTR_KEPT
+                )
 
             token["data"] = attrs
+            token[ATTR_DECISIONS_KEY] = decisions
 
         return token
 
@@ -748,3 +838,264 @@ class BleachSanitizerFilter(html5lib_shim.SanitizerFilter):
 
         del token["name"]
         return token
+
+
+
+# Private keys stamped onto tokens by the fidelity layer; never part of the
+# security semantics and always removed before a token reaches the stock
+# serializer.
+_ELEMENT_KEY = "__bleach_element__"
+_SNAPSHOT_KEY = "__bleach_snapshot__"
+
+
+class _ElementAnnotatingFilter(html5lib_shim.Filter):
+    """Stamps walker tag tokens with the etree element they came from.
+
+    The html5lib etree walker yields plain dictionaries, so downstream code
+    cannot ask "which element did this StartTag come from?".  Fidelity
+    rendering needs that identity to look up the element's source record.
+    This filter walks in lockstep with the walker's depth-first order and
+    stamps each StartTag/EmptyTag/EndTag with a private element marker.
+
+    It only annotates--token data and order are untouched, so the security
+    filter sees exactly the same stream it normally would.
+    """
+
+    def __init__(self, source, fragment):
+        super().__init__(source)
+        # Real elements in document order; the document fragment root and
+        # comment/processing nodes are skipped because the walker never emits
+        # StartTag tokens for them.
+        def _is_real_element(node):
+            tag = getattr(node, "tag", None)
+            return isinstance(tag, str) and tag not in (
+                "DOCUMENT_ROOT",
+                "DOCUMENT_FRAGMENT",
+            )
+
+        self._elements = [node for node in fragment.iter() if _is_real_element(node)]
+        self._index = 0
+        self._stack = []
+
+    def __iter__(self):
+        for token in html5lib_shim.Filter.__iter__(self):
+            token_type = token["type"]
+            if token_type in ("StartTag", "EmptyTag"):
+                element = self._elements[self._index]
+                self._index += 1
+                token[_ELEMENT_KEY] = element
+                if token_type == "StartTag":
+                    self._stack.append(element)
+            elif token_type == "EndTag" and self._stack:
+                token[_ELEMENT_KEY] = self._stack.pop()
+            yield token
+
+
+class _TagSnapshotFilter(html5lib_shim.Filter):
+    """Remembers each tag token's attributes immediately after sanitizing.
+
+    Downstream user filters (for example LinkifyFilter) are allowed to
+    rewrite tokens.  The snapshot is a frozen copy of the attribute map; the
+    fidelity renderer compares the final token against it and disables
+    source reuse for any tag whose attributes were changed or whose token
+    shape no longer matches, so a filter's modification is always visible in
+    the output instead of being silently overwritten by a source slice.
+    """
+
+    def __iter__(self):
+        for token in html5lib_shim.Filter.__iter__(self):
+            if token["type"] in ("StartTag", "EmptyTag"):
+                token[_SNAPSHOT_KEY] = tuple(
+                    (key, value) for key, value in token.get("data", {}).items()
+                )
+            yield token
+
+
+class FidelityRenderer:
+    """Renders a sanitized token stream reusing source slices where safe.
+
+    The security result is computed entirely by the regular
+    :class:`BleachSanitizerFilter`; this class only chooses the *spelling* of
+    each emitted tag:
+
+    * **full reuse** -- an untouched source tag is emitted verbatim
+      (preserving casing, whitespace, quoting and the tag-level form);
+    * **splice reuse** -- forbidden attributes are cut out of the source tag
+      by exact character spans, so the remaining attributes keep their source
+      spelling and order;
+    * **fallback** -- the regular html5lib serializer renders the token, so
+      reparsed structure, text and attributes are identical to a normal
+      (non-fidelity) clean.
+
+    Tokens are grouped into maximal *runs* of fallback tokens between raw
+    pieces.  Each run goes through one serializer instance so the
+    serializer's stateful ``in_cdata`` tracking (relevant inside
+    ``style``/``script``-like elements) stays contiguous.  A single dangerous
+    attribute only ever invalidates its own tag; safe sibling tags before and
+    after it are still reused.
+    """
+
+    def __init__(self, serializer, source_map):
+        self.serializer = serializer
+        self.source_map = source_map
+
+    def render(self, token_stream):
+        tokens = list(token_stream)
+        pieces = []
+        fallback_run = []
+
+        def flush():
+            if fallback_run:
+                pieces.append(
+                    self.serializer.render(iter(fallback_run))
+                )
+                fallback_run.clear()
+
+        for token in tokens:
+            raw = self._raw_piece(token)
+            if raw is None:
+                fallback_run.append(self._public_token(token))
+            else:
+                flush()
+                pieces.append(raw)
+        flush()
+        return "".join(pieces)
+
+    # -- per-token decisions ------------------------------------------------
+
+    def _raw_piece(self, token):
+        """Returns the exact source text for a token, or None for fallback."""
+        token_type = token["type"]
+
+        if token_type in ("StartTag", "EmptyTag"):
+            return self._raw_open_piece(token)
+
+        if token_type == "EndTag":
+            if not self.source_map.end_tags_usable:
+                return None
+            # Keep rawtext/cdata end tags in the same serializer run as
+            # their start tag and content.
+            if token["name"].lower() in _RAWTEXT_ELEMENT_NAMES:
+                return None
+            element = token.get(_ELEMENT_KEY)
+            if element is None:
+                return None
+            record = self.source_map.take_end_tag(token["name"].lower())
+            if record is None:
+                return None
+            return record.raw
+
+        return None
+
+    def _raw_open_piece(self, token):
+        element = token.get(_ELEMENT_KEY)
+        if element is None:
+            return None
+        record = self.source_map.source_for(element)
+        if record is None or not record.raw:
+            return None
+
+        # RCData/RawText/CDATA elements (style, script, title, textarea, ...)
+        # change the serializer's in_cdata state so their raw text content is
+        # emitted without escaping. Reusing the start tag while letting the
+        # serializer render only the content would desynchronize that state,
+        # so these tags always go through the serializer as a contiguous run.
+        if token["name"].lower() in _RAWTEXT_ELEMENT_NAMES:
+            return None
+
+        decisions = token.get(ATTR_DECISIONS_KEY) or {}
+        kept_attrs = token.get("data", {})
+
+        # A downstream user filter may have rewritten the token after the
+        # security decision. Compare against the post-sanitizer snapshot and
+        # refuse source reuse when any attribute or value differs.
+        snapshot = token.get(_SNAPSHOT_KEY)
+        if snapshot is not None:
+            current = tuple((key, value) for key, value in kept_attrs.items())
+            if current != snapshot:
+                return None
+
+        # A value-changing decision (url_policy rewrite, CSS sanitization,
+        # SVG IRI fixup) means the source spelling no longer describes the
+        # output value. The whole tag is reserialized so the processed value
+        # is what gets emitted--fidelity can never resurrect an old value.
+        if any(decision == ATTR_CHANGED for decision in decisions.values()):
+            return None
+
+        # A trailing solidus on a non-void element is re-interpreted by the
+        # parser; emitting it would add a token the tree does not have.
+        if record.self_closing and token["name"].lower() not in voidElements:
+            return None
+
+        dropped = [
+            name
+            for (_ns, name), decision in decisions.items()
+            if decision == ATTR_DROPPED
+        ]
+
+        if not dropped:
+            # No attribute changed and none was dropped: reuse verbatim, but
+            # only when the token's attribute set really matches the source
+            # tag (defense in depth against downstream filters) and the
+            # source slice re-parses to exactly the sanitizer's decoded
+            # attribute map (so no entity or quoting trick rides along).
+            if not self._attrs_match_source(token, record):
+                return None
+            if not tag_reparses_equivalently(record.raw, kept_attrs):
+                return None
+            return record.raw
+
+        # Some attributes were removed: splice them out of the source tag by
+        # span, preserving every other attribute's exact spelling.
+        kept_lower = {name.lower() for (_ns, name) in kept_attrs.keys()}
+        new_text, ok = rebuild_tag_with_attrs(record.raw, kept_lower)
+        if not ok:
+            return None
+        # Re-verify the spliced result carries exactly the surviving
+        # attributes and re-parses to the same decoded values; otherwise fall
+        # back rather than emit an uncertain tag.
+        if not self._splice_is_sound(new_text, kept_attrs):
+            return None
+        if not tag_reparses_equivalently(new_text, kept_attrs):
+            return None
+        return new_text
+
+    # -- helpers ------------------------------------------------------------
+
+    def _attrs_match_source(self, token, record):
+        from bleach.fidelity import parse_tag_spans
+
+        try:
+            _header, source_attrs, _closing = parse_tag_spans(record.raw)
+        except Exception:
+            return False
+        source_names = [name for (name, _s, _e, _q) in source_attrs]
+        token_names = [
+            name.lower() for (_ns, name) in token.get("data", {}).keys()
+        ]
+        return source_names == token_names
+
+    def _splice_is_sound(self, new_text, kept_attrs):
+        """Checks the spliced tag re-parses to precisely the kept attributes.
+
+        A fresh, entity-consuming parser (browser semantics) is used so a
+        span mistake could never silently introduce or drop an attribute.
+        """
+        from bleach.fidelity import parse_tag_spans
+
+        try:
+            _header, source_attrs, _closing = parse_tag_spans(new_text)
+        except Exception:
+            return False
+        spliced = sorted(name for (name, _s, _e, _q) in source_attrs)
+        expected = sorted(name.lower() for (_ns, name) in kept_attrs.keys())
+        return spliced == expected
+
+    def _public_token(self, token):
+        """Strips private fidelity markers before stock serialization."""
+        private = (_ELEMENT_KEY, _SNAPSHOT_KEY, ATTR_DECISIONS_KEY)
+        if not any(key in token for key in private):
+            return token
+        return {
+            key: value for key, value in token.items() if key not in private
+        }
